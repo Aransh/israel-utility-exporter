@@ -122,7 +122,28 @@ function dependencyChanges(prevTag) {
   ]);
   const groups = { runtime: [], dev: [] };
   for (const name of [...new Set([...Object.keys(prev), ...Object.keys(cur)])].sort()) {
-    if (prev[name] === cur[name]) continue;
+    if (prev[name] === cur[name]) {
+      // Same resolved version can still be a real change: a widened range
+      // or a move between devDependencies and dependencies.
+      const wasRuntime = name in (prevPkg?.dependencies ?? {});
+      const isRuntime = name in (curPkg.dependencies ?? {});
+      const prevRange =
+        prevPkg?.dependencies?.[name] ?? prevPkg?.devDependencies?.[name];
+      const curRange =
+        curPkg.dependencies?.[name] ?? curPkg.devDependencies?.[name];
+      if (wasRuntime !== isRuntime && prevRange && curRange) {
+        groups[isRuntime ? 'runtime' : 'dev'].push({
+          name,
+          change: `${name} ${cur[name]} (moved to ${isRuntime ? 'runtime' : 'dev'} dependencies)`,
+        });
+      } else if (prevRange && curRange && prevRange !== curRange) {
+        groups[runtime.has(name) ? 'runtime' : 'dev'].push({
+          name,
+          change: `${name} range ${prevRange} → ${curRange} (resolved ${cur[name]})`,
+        });
+      }
+      continue;
+    }
     const change =
       prev[name] == null
         ? `${name} ${cur[name]} (new)`
@@ -165,10 +186,10 @@ function humanCommits(prevTag) {
 }
 
 function dockerBaseChange(prevTag) {
+  // Ordered per-stage list, not a set: in a multi-stage build one stage
+  // can move to a new base while another retains the old one.
   const froms = (dockerfile) =>
-    new Set(
-      [...dockerfile.matchAll(/^FROM\s+(\S+)/gim)].map((m) => m[1]),
-    );
+    [...dockerfile.matchAll(/^FROM\s+(\S+)/gim)].map((m) => m[1]);
   let cur;
   try {
     cur = froms(readFileSync(new URL('Dockerfile', root), 'utf8'));
@@ -178,14 +199,13 @@ function dockerBaseChange(prevTag) {
   const prevRaw = git(['show', `${prevTag}:Dockerfile`], { allowFail: true });
   if (!prevRaw) return null;
   const prev = froms(prevRaw);
-  const removed = [...prev].filter((i) => !cur.has(i));
-  const added = [...cur].filter((i) => !prev.has(i));
-  if (!removed.length || !added.length) return null;
-  return `Docker base image: ${removed.join(', ')} → ${added.join(', ')}`;
+  if (prev.join('\n') === cur.join('\n')) return null;
+  const show = (list) => [...new Set(list)].join(', ');
+  return `Docker base image: ${show(prev)} → ${show(cur)}`;
 }
 
 const NO_IMPACT_CLAIM =
-  /nothing (here )?(alters|changes)|no user-facing|development and test changes only|(does not|doesn't) (alter|affect|change)|is unchanged/i;
+  /nothing (here )?(alters|changes|affects)|nothing changed for users|no (user|runtime|user-facing)( |-facing)? (impact|changes)|no user-facing|development and test changes only|(does not|doesn't) (alter|affect|change) (the )?(published|runtime|users|plugin|exporter|behaviou?r)|(published \w+|plugin|exporter|runtime|behaviou?r) is unchanged/i;
 
 /** Files that don't change runtime behavior. */
 const NON_RUNTIME_FILE =
@@ -210,8 +230,30 @@ function dependencyOnly(prevTag) {
 
 function runtimeChanges(prevTag) {
   const docker = dockerBaseChange(prevTag);
+  const direct = dependencyChanges(prevTag).runtime;
+  // Transitive production-tree changes count as runtime changes even
+  // though the notes bullet lists direct dependencies only.
+  const tree = (lock) => {
+    const out = {};
+    for (const [path, entry] of Object.entries(lock?.packages ?? {})) {
+      if (!path || entry.dev) continue;
+      out[path.replace(/^node_modules\//, '')] = entry.version;
+    }
+    return out;
+  };
+  const curLock = JSON.parse(readFileSync(new URL('package-lock.json', root), 'utf8'));
+  const prevTree = tree(jsonAt(prevTag, 'package-lock.json'));
+  const curTree = tree(curLock);
+  const directNames = new Set(direct.map((d) => d.name));
+  const transitive = [
+    ...new Set([...Object.keys(prevTree), ...Object.keys(curTree)]),
+  ]
+    .filter((name) => prevTree[name] !== curTree[name] && !directNames.has(name))
+    .sort()
+    .map((name) => `${name} ${prevTree[name] ?? '∅'} → ${curTree[name] ?? '∅'} (transitive)`);
   return [
-    ...dependencyChanges(prevTag).runtime.map((d) => d.change),
+    ...direct.map((d) => d.change),
+    ...transitive,
     ...(docker ? [docker] : []),
   ];
 }
@@ -225,10 +267,9 @@ function generatedDependencyBody(prevTag) {
   if (depBullet) bullets.push(depBullet);
   if (docker) bullets.push(docker);
   if (!bullets.length) return '### Changed\n\n- Dependency updates.';
-  const intro =
-    deps.runtime.length || docker
-      ? 'Dependency updates only.'
-      : 'Development dependency updates only; no runtime changes.';
+  const intro = runtimeChanges(prevTag).length
+    ? 'Dependency updates only.'
+    : 'Development dependency updates only; no runtime changes.';
   return `${intro}\n\n### Changed\n\n${bullets.map((b) => `- ${b}`).join('\n')}`;
 }
 
