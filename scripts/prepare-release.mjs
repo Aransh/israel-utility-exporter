@@ -7,7 +7,8 @@
  *   node scripts/prepare-release.mjs 1.0.5
  *
  * First match wins:
- *   1. A non-empty section for the version already exists — do nothing.
+ *   1. A non-empty section for the version already exists — keep it, only
+ *      appending dependency updates it doesn't already mention (below).
  *   2. "## [Unreleased]" has content — promote it to the version heading,
  *      body verbatim, and leave a fresh empty Unreleased above it.
  *   3. Otherwise generate a section from the net change since the last
@@ -16,11 +17,14 @@
  *      versions), and the Docker base image if it changed. With nothing
  *      to report, the section is a plain "Dependency updates."
  *
- * Compare links at the bottom are updated whenever a section is created
- * or promoted. Running it twice is a no-op the second time.
+ * Dependency updates since the last tag are always mentioned: appended
+ * to a promoted or pre-existing section too, unless the notes already
+ * mention them. Compare links at the bottom are updated whenever a
+ * section is created or promoted. Running it twice is a no-op the
+ * second time.
  */
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 
 const version = (process.argv[2] ?? '').trim().replace(/^v/, '');
 if (!/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(version)) {
@@ -30,6 +34,13 @@ if (!/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(version)) {
 const today = new Date().toISOString().slice(0, 10);
 
 const root = new URL('..', import.meta.url);
+
+/** Write via a temp file + rename, so an interrupted run can't truncate. */
+function writeChangelog(content) {
+  const tmp = new URL(`CHANGELOG.md.tmp-${process.pid}`, root);
+  writeFileSync(tmp, content);
+  renameSync(tmp, changelogPath);
+}
 const changelogPath = new URL('CHANGELOG.md', root);
 let text = readFileSync(changelogPath, 'utf8');
 if (!text.endsWith('\n')) text += '\n';
@@ -110,7 +121,7 @@ function dependencyChanges(prevTag) {
         : cur[name] == null
           ? `${name} (removed)`
           : `${name} ${prev[name]} → ${cur[name]}`;
-    groups[runtime.has(name) ? 'runtime' : 'dev'].push(change);
+    groups[runtime.has(name) ? 'runtime' : 'dev'].push({ name, change });
   }
   return groups;
 }
@@ -121,6 +132,15 @@ function humanCommits(prevTag) {
     { allowFail: true },
   );
   if (!log) return [];
+  const internal = (subject) => {
+    // A revert of internal work is internal too: Revert "fix(ci): …"
+    const inner = /^Revert "(.+)"$/.exec(subject)?.[1] ?? subject;
+    return (
+      /^(chore|ci|docs|test|style|refactor|build)(\(|!?:)/i.test(inner) ||
+      /^(feat|fix|perf)\((ci|release|docker-release|build|deps)\)!?:/i.test(inner) ||
+      /^bump version/i.test(inner)
+    );
+  };
   return log
     .split('\n')
     .map((l) => l.split('\t'))
@@ -128,11 +148,10 @@ function humanCommits(prevTag) {
       ([author, subject]) =>
         author !== 'renovate[bot]' &&
         subject &&
-        // Internal-only conventional types are not release notes; feat/fix/
-        // perf and unprefixed subjects are kept so a real change cannot hide
-        // under "dependency updates".
-        !/^(chore|ci|docs|test|style|refactor|build)(\(|:)/i.test(subject) &&
-        !/^bump version/i.test(subject),
+        // Internal-only conventional types/scopes are not release notes;
+        // feat/fix/perf and unprefixed subjects are kept so a real change
+        // cannot hide under "dependency updates".
+        !internal(subject),
     )
     .map(([, subject]) => subject);
 }
@@ -163,20 +182,94 @@ function generatedBody() {
   if (prevTag) {
     bullets.push(...humanCommits(prevTag));
     const deps = dependencyChanges(prevTag);
-    if (deps.runtime.length && deps.dev.length) {
-      bullets.push(
-        `Dependency updates: ${deps.runtime.join(', ')}; dev: ${deps.dev.join(', ')}`,
-      );
-    } else if (deps.runtime.length) {
-      bullets.push(`Dependency updates: ${deps.runtime.join(', ')}`);
-    } else if (deps.dev.length) {
-      bullets.push(`Dependency updates (dev): ${deps.dev.join(', ')}`);
-    }
+    const depBullet = dependencyBullet(deps);
+    if (depBullet) bullets.push(depBullet);
     const docker = dockerBaseChange(prevTag);
     if (docker) bullets.push(docker);
   }
   if (!bullets.length) bullets.push('Dependency updates.');
   return `### Changed\n\n${bullets.map((b) => `- ${b}`).join('\n')}`;
+}
+
+/**
+ * Dependency (and Docker base image) changes since the last tag, as
+ * bullets. These are always mentioned in the release notes, even when the
+ * notes themselves were written by hand under [Unreleased] or an existing
+ * section — a dependency-update release whose notes omit the dependency
+ * updates would be misleading. Empty when nothing changed, or when the
+ * notes already mention dependency updates.
+ */
+function dependencyBullet(deps) {
+  const list = (group) => group.map((d) => d.change).join(', ');
+  if (deps.runtime.length && deps.dev.length) {
+    return `Dependency updates: ${list(deps.runtime)}; dev: ${list(deps.dev)}`;
+  }
+  if (deps.runtime.length) return `Dependency updates: ${list(deps.runtime)}`;
+  if (deps.dev.length) return `Dependency updates (dev): ${list(deps.dev)}`;
+  return null;
+}
+
+function dependencyBullets(existingBody) {
+  const prevTag = previousTag();
+  if (!prevTag) return [];
+  const bullets = [];
+  const deps = dependencyChanges(prevTag);
+  if (/dependency updates/i.test(existingBody)) {
+    // Notes already cover dependency updates in general; only append
+    // changes they don't mention by name, so nothing current is omitted
+    // and nothing is duplicated.
+    for (const group of ['runtime', 'dev']) {
+      deps[group] = deps[group].filter((d) => !existingBody.includes(d.name));
+    }
+  }
+  const depBullet = dependencyBullet(deps);
+  if (depBullet) bullets.push(depBullet);
+  // Checked independently: mentioning dependency updates says nothing
+  // about the Docker base image.
+  const docker = dockerBaseChange(prevTag);
+  if (docker && !/docker base image/i.test(existingBody)) bullets.push(docker);
+  return bullets;
+}
+
+/** Insert bullets at the end of a section's ### Changed, or add one. */
+function insertBullets(lines, section, bullets) {
+  if (!bullets.length) return lines;
+  const items = bullets.map((b) => `- ${b}`);
+  // Link definitions may follow the final section's body; changelog.mjs
+  // stops reading at the first one, so bullets must land before them.
+  let limit = section.end;
+  for (let i = section.start + 1; i < section.end; i++) {
+    if (/^\[[^\]]+\]:\s/.test(lines[i])) {
+      limit = i;
+      break;
+    }
+  }
+  let changedAt = -1;
+  let insertAt = limit;
+  for (let i = section.start + 1; i < limit; i++) {
+    if (/^###\s+Changed\b/.test(lines[i])) changedAt = i;
+    else if (changedAt !== -1 && /^###\s+/.test(lines[i])) {
+      insertAt = i;
+      break;
+    }
+  }
+  if (changedAt === -1) {
+    // No ### Changed yet: append one at the end of the section body,
+    // before any link definitions.
+    let end = limit;
+    while (end > section.start + 1 && lines[end - 1] === '') end--;
+    return [
+      ...lines.slice(0, end),
+      '',
+      '### Changed',
+      '',
+      ...items,
+      ...lines.slice(end),
+    ];
+  }
+  let end = insertAt;
+  while (end > changedAt + 1 && lines[end - 1] === '') end--;
+  return [...lines.slice(0, end), ...items, ...lines.slice(end)];
 }
 
 /** Refresh [Unreleased] / [version] compare links, keeping the rest. */
@@ -211,7 +304,15 @@ const existing = secs.find((s) => s.label === version);
 const unreleased = secs.find((s) => s.label === 'Unreleased');
 
 if (existing?.body) {
-  console.log(`CHANGELOG.md already documents ${version}; leaving it alone.`);
+  const bullets = dependencyBullets(existing.body);
+  if (!bullets.length) {
+    console.log(`CHANGELOG.md already documents ${version}; leaving it alone.`);
+    process.exit(0);
+  }
+  writeChangelog(insertBullets(lines, existing, bullets).join('\n'));
+  console.log(
+    `CHANGELOG.md: [${version}] exists; appended dependency updates since the last tag.`,
+  );
   process.exit(0);
 }
 
@@ -231,6 +332,8 @@ if (existing) {
   out = [...lines];
   out[unreleased.start] = `## [${version}] - ${today}`;
   out.splice(unreleased.start, 0, '## [Unreleased]', '');
+  const promoted = sections(out).find((s) => s.label === version);
+  out = insertBullets(out, promoted, dependencyBullets(unreleased.body));
   action = `promoted [Unreleased] to [${version}] - ${today}`;
 } else {
   const section = [`## [${version}] - ${today}`, '', ...generatedBody().split('\n'), ''];
@@ -245,5 +348,5 @@ if (existing) {
   action = `generated a [${version}] - ${today} section`;
 }
 
-writeFileSync(changelogPath, updateLinks(out).join('\n'));
+writeChangelog(updateLinks(out).join('\n'));
 console.log(`CHANGELOG.md: ${action}.`);
