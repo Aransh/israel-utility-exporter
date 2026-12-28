@@ -19,9 +19,17 @@
  *
  * Dependency updates since the last tag are always mentioned: appended
  * to a promoted or pre-existing section too, unless the notes already
- * mention them. Compare links at the bottom are updated whenever a
- * section is created or promoted. Running it twice is a no-op the
- * second time.
+ * mention them.
+ *
+ * The goal is accurate notes, not failing the release. When the change
+ * since the last tag is dependencies/tooling only (no runtime code, no
+ * user-facing commits) and the hand-written notes are journal-length or
+ * claim no impact while runtime dependencies actually changed, the notes
+ * are replaced with a generated, accurate, concise section derived from
+ * the actual diff. A contradicted no-impact claim in otherwise real
+ * notes is stripped and the runtime changes are appended. Compare links
+ * at the bottom are updated whenever a section is created or promoted.
+ * Running it twice is a no-op the second time.
  */
 import { execFileSync } from 'node:child_process';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -114,7 +122,28 @@ function dependencyChanges(prevTag) {
   ]);
   const groups = { runtime: [], dev: [] };
   for (const name of [...new Set([...Object.keys(prev), ...Object.keys(cur)])].sort()) {
-    if (prev[name] === cur[name]) continue;
+    if (prev[name] === cur[name]) {
+      // Same resolved version can still be a real change: a widened range
+      // or a move between devDependencies and dependencies.
+      const wasRuntime = name in (prevPkg?.dependencies ?? {});
+      const isRuntime = name in (curPkg.dependencies ?? {});
+      const prevRange =
+        prevPkg?.dependencies?.[name] ?? prevPkg?.devDependencies?.[name];
+      const curRange =
+        curPkg.dependencies?.[name] ?? curPkg.devDependencies?.[name];
+      if (wasRuntime !== isRuntime && prevRange && curRange) {
+        groups[isRuntime ? 'runtime' : 'dev'].push({
+          name,
+          change: `${name} ${cur[name]} (moved to ${isRuntime ? 'runtime' : 'dev'} dependencies)`,
+        });
+      } else if (prevRange && curRange && prevRange !== curRange) {
+        groups[runtime.has(name) ? 'runtime' : 'dev'].push({
+          name,
+          change: `${name} range ${prevRange} → ${curRange} (resolved ${cur[name]})`,
+        });
+      }
+      continue;
+    }
     const change =
       prev[name] == null
         ? `${name} ${cur[name]} (new)`
@@ -157,10 +186,10 @@ function humanCommits(prevTag) {
 }
 
 function dockerBaseChange(prevTag) {
+  // Ordered per-stage list, not a set: in a multi-stage build one stage
+  // can move to a new base while another retains the old one.
   const froms = (dockerfile) =>
-    new Set(
-      [...dockerfile.matchAll(/^FROM\s+(\S+)/gim)].map((m) => m[1]),
-    );
+    [...dockerfile.matchAll(/^FROM\s+(\S+)/gim)].map((m) => m[1]);
   let cur;
   try {
     cur = froms(readFileSync(new URL('Dockerfile', root), 'utf8'));
@@ -170,14 +199,143 @@ function dockerBaseChange(prevTag) {
   const prevRaw = git(['show', `${prevTag}:Dockerfile`], { allowFail: true });
   if (!prevRaw) return null;
   const prev = froms(prevRaw);
-  const removed = [...prev].filter((i) => !cur.has(i));
-  const added = [...cur].filter((i) => !prev.has(i));
-  if (!removed.length || !added.length) return null;
-  return `Docker base image: ${removed.join(', ')} → ${added.join(', ')}`;
+  if (prev.join('\n') === cur.join('\n')) return null;
+  const show = (list) => [...new Set(list)].join(', ');
+  return `Docker base image: ${show(prev)} → ${show(cur)}`;
+}
+
+const NO_IMPACT_CLAIM =
+  /nothing (here )?(alters|changes|affects)|nothing changed for users|no (user|runtime|user-facing)( |-facing)? (impact|changes)|no user-facing|development and test changes only|(does not|doesn't) (alter|affect|change) (the )?(published|runtime|users|plugin|exporter|behaviou?r)|(published \w+|plugin|exporter|runtime|behaviou?r) is unchanged/i;
+
+/** Files that don't change runtime behavior. */
+const NON_RUNTIME_FILE =
+  /^(?:package\.json|package-lock\.json|Dockerfile|renovate\.json|\.renovaterc.*|tsconfig.*\.json|eslint\..*|\.editorconfig|\.gitignore|\.npmrc|\.nvmrc|\.node-version|.*\.md|(?:\.github|scripts|test|tests|docs)\/.*)$/;
+
+/**
+ * True when everything since the last tag is dependencies, tooling, tests,
+ * or docs — the case where accurate notes can be generated from the diff
+ * alone, with no hand-written prose needed.
+ */
+function dependencyOnly(prevTag) {
+  // Net diff is the truth for what ships; commit subjects can describe
+  // work that later netted out, so they don't veto this.
+  if (!prevTag) return false;
+  const files = git(['diff', '--name-only', `${prevTag}..HEAD`], {
+    allowFail: true,
+  })
+    .split('\n')
+    .filter(Boolean);
+  return files.every((f) => NON_RUNTIME_FILE.test(f));
+}
+
+function runtimeChanges(prevTag) {
+  const docker = dockerBaseChange(prevTag);
+  const direct = dependencyChanges(prevTag).runtime;
+  // Transitive production-tree changes count as runtime changes even
+  // though the notes bullet lists direct dependencies only.
+  const tree = (lock) => {
+    const out = {};
+    for (const [path, entry] of Object.entries(lock?.packages ?? {})) {
+      if (!path || entry.dev) continue;
+      out[path.replace(/^node_modules\//, '')] = entry.version;
+    }
+    return out;
+  };
+  const curLock = JSON.parse(readFileSync(new URL('package-lock.json', root), 'utf8'));
+  const prevTree = tree(jsonAt(prevTag, 'package-lock.json'));
+  const curTree = tree(curLock);
+  const directNames = new Set(direct.map((d) => d.name));
+  const transitive = [
+    ...new Set([...Object.keys(prevTree), ...Object.keys(curTree)]),
+  ]
+    .filter((name) => prevTree[name] !== curTree[name] && !directNames.has(name))
+    .sort()
+    .map((name) => `${name} ${prevTree[name] ?? '∅'} → ${curTree[name] ?? '∅'} (transitive)`);
+  return [
+    ...direct.map((d) => d.change),
+    ...transitive,
+    ...(docker ? [docker] : []),
+  ];
+}
+
+/** Concise, accurate section for a dependency-only release. */
+function generatedDependencyBody(prevTag) {
+  const deps = dependencyChanges(prevTag);
+  const docker = dockerBaseChange(prevTag);
+  const bullets = [];
+  const depBullet = dependencyBullet(deps);
+  if (depBullet) bullets.push(depBullet);
+  if (docker) bullets.push(docker);
+  if (!bullets.length) return '### Changed\n\n- Dependency updates.';
+  const intro = runtimeChanges(prevTag).length
+    ? 'Dependency updates only.'
+    : 'Development dependency updates only; no runtime changes.';
+  return `${intro}\n\n### Changed\n\n${bullets.map((b) => `- ${b}`).join('\n')}`;
+}
+
+const PROSE_LIMIT = 900;
+function proseLength(body) {
+  return body
+    .split('\n')
+    .filter((line) => !/^- (Dependency updates|Docker base image)/.test(line))
+    .join('\n')
+    .trim().length;
+}
+
+/**
+ * Make hand-written notes accurate instead of failing on them. Returns a
+ * replacement body, or null to keep the original (with dependency bullets
+ * appended by the caller).
+ */
+function accurateBody(body) {
+  const prevTag = previousTag();
+  if (!prevTag) return null;
+  const contradicted =
+    NO_IMPACT_CLAIM.test(body) && runtimeChanges(prevTag).length > 0;
+  if (dependencyOnly(prevTag) && (contradicted || proseLength(body) > PROSE_LIMIT)) {
+    console.log(
+      'CHANGELOG.md: dependency-only change since ' +
+        `${prevTag}; replacing hand-written notes with a generated accurate section.`,
+    );
+    return generatedDependencyBody(prevTag);
+  }
+  if (contradicted) {
+    // Real notes with a false no-impact claim: drop the claiming
+    // paragraph(s); the caller appends the runtime changes.
+    console.log(
+      'CHANGELOG.md: removing no-impact claim contradicted by runtime ' +
+        `changes since ${prevTag}: ${runtimeChanges(prevTag).join('; ')}.`,
+    );
+    return body
+      .split(/\n\s*\n/)
+      .filter((paragraph) => !NO_IMPACT_CLAIM.test(paragraph))
+      .join('\n\n')
+      .trim();
+  }
+  return null;
+}
+
+/** Replace a section's body, preserving any link definitions after it. */
+function replaceSectionBody(lines, section, body) {
+  const links = lines
+    .slice(section.start + 1, section.end)
+    .filter((line) => /^\[[^\]]+\]:\s/.test(line));
+  return [
+    ...lines.slice(0, section.start + 1),
+    '',
+    ...body.split('\n'),
+    '',
+    ...links,
+    ...(links.length ? [''] : []),
+    ...lines.slice(section.end),
+  ];
 }
 
 function generatedBody() {
   const prevTag = previousTag();
+  if (prevTag && dependencyOnly(prevTag)) {
+    return generatedDependencyBody(prevTag);
+  }
   const bullets = [];
   if (prevTag) {
     bullets.push(...humanCommits(prevTag));
@@ -304,6 +462,15 @@ const existing = secs.find((s) => s.label === version);
 const unreleased = secs.find((s) => s.label === 'Unreleased');
 
 if (existing?.body) {
+  const accurate = accurateBody(existing.body);
+  if (accurate !== null) {
+    let out = replaceSectionBody(lines, existing, accurate);
+    const section = sections(out).find((s) => s.label === version);
+    out = insertBullets(out, section, dependencyBullets(accurate));
+    writeChangelog(out.join('\n'));
+    console.log(`CHANGELOG.md: [${version}] notes made accurate automatically.`);
+    process.exit(0);
+  }
   const bullets = dependencyBullets(existing.body);
   if (!bullets.length) {
     console.log(`CHANGELOG.md already documents ${version}; leaving it alone.`);
@@ -333,7 +500,14 @@ if (existing) {
   out[unreleased.start] = `## [${version}] - ${today}`;
   out.splice(unreleased.start, 0, '## [Unreleased]', '');
   const promoted = sections(out).find((s) => s.label === version);
-  out = insertBullets(out, promoted, dependencyBullets(unreleased.body));
+  const accurate = accurateBody(unreleased.body);
+  if (accurate !== null) {
+    out = replaceSectionBody(out, promoted, accurate);
+    const section = sections(out).find((s) => s.label === version);
+    out = insertBullets(out, section, dependencyBullets(accurate));
+  } else {
+    out = insertBullets(out, promoted, dependencyBullets(unreleased.body));
+  }
   action = `promoted [Unreleased] to [${version}] - ${today}`;
 } else {
   const section = [`## [${version}] - ${today}`, '', ...generatedBody().split('\n'), ''];
