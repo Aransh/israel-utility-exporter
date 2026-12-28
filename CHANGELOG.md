@@ -9,6 +9,16 @@ Each released version has a matching `vX.Y.Z` git tag; the release workflow uses
 the section below the matching heading as the GitHub release notes, so keep the
 headings in the `## [x.y.z] - YYYY-MM-DD` form.
 
+## [Unreleased]
+
+## [1.1.1] - 2026-12-28
+
+### Changed
+
+- Cleanup dashboard descriptions
+- Dependency updates: js-yaml 5.4.2 → 5.6.2; dev: @types/node 24.13.6 → 26.6.12, eslint 10.11.0 → 10.17.0, rimraf 6.1.3 → 6.1.6, tsx 4.23.15 → 4.23.16, typescript-eslint 8.70.1 → 8.79.0
+- Docker base image: node:24-alpine → node:26-alpine
+
 ## [1.1.0] - 2026-09-21
 
 ### Added
@@ -719,7 +729,8 @@ the version declaration itself.
 - Multi-arch (amd64/arm64) Docker image published to Docker Hub as
   `aransh/israel-utility-exporter`.
 
-[Unreleased]: https://github.com/Aransh/israel-utility-exporter/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Aransh/israel-utility-exporter/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/Aransh/israel-utility-exporter/compare/v1.1.0...v1.1.1
 [1.0.0]: https://github.com/Aransh/israel-utility-exporter/compare/v0.6.6...v1.0.0
 [0.6.1]: https://github.com/Aransh/israel-utility-exporter/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Aransh/israel-utility-exporter/compare/v0.5.0...v0.6.0
