@@ -47,8 +47,16 @@ function git(args, { allowFail = false } = {}) {
 function sections(lines) {
   const found = [];
   lines.forEach((line, i) => {
-    const m = /^##\s+\[([^\]]+)\]/.exec(line);
-    if (m) found.push({ label: m[1], start: i });
+    // Same heading forms scripts/changelog.mjs accepts — ## [1.2.3],
+    // ## [v1.2.3], ## 1.2.3 — plus [Unreleased]. Recognizing fewer forms
+    // than changelog.mjs would duplicate an existing section.
+    const m =
+      /^##\s+(?:\[([^\]]+)\]|(Unreleased|v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?))(?=\s|$)/.exec(
+        line,
+      );
+    if (m) {
+      found.push({ label: (m[1] ?? m[2]).replace(/^v(?=[0-9])/, ''), start: i });
+    }
   });
   return found.map((s, i) => {
     const end = i + 1 < found.length ? found[i + 1].start : lines.length;
@@ -185,7 +193,8 @@ function updateLinks(lines) {
       : `[${version}]: ${repoUrl}/releases/tag/v${version}`,
   ];
   const kept = lines.filter(
-    (l) => !new RegExp(`^\\[(Unreleased|${version.replace(/\./g, '\\.')})\\]:\\s`).test(l),
+    (l) =>
+      !new RegExp(`^\\[(Unreleased|v?${version.replace(/\./g, '\\.')})\\]:\\s`).test(l),
   );
   const firstLink = kept.findIndex((l) => /^\[[^\]]+\]:\s/.test(l));
   if (firstLink === -1) {
