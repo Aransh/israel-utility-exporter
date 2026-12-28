@@ -19,9 +19,17 @@
  *
  * Dependency updates since the last tag are always mentioned: appended
  * to a promoted or pre-existing section too, unless the notes already
- * mention them. Compare links at the bottom are updated whenever a
- * section is created or promoted. Running it twice is a no-op the
- * second time.
+ * mention them.
+ *
+ * The goal is accurate notes, not failing the release. When the change
+ * since the last tag is dependencies/tooling only (no runtime code, no
+ * user-facing commits) and the hand-written notes are journal-length or
+ * claim no impact while runtime dependencies actually changed, the notes
+ * are replaced with a generated, accurate, concise section derived from
+ * the actual diff. A contradicted no-impact claim in otherwise real
+ * notes is stripped and the runtime changes are appended. Compare links
+ * at the bottom are updated whenever a section is created or promoted.
+ * Running it twice is a no-op the second time.
  */
 import { execFileSync } from 'node:child_process';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -176,8 +184,117 @@ function dockerBaseChange(prevTag) {
   return `Docker base image: ${removed.join(', ')} → ${added.join(', ')}`;
 }
 
+const NO_IMPACT_CLAIM =
+  /nothing (here )?(alters|changes)|no user-facing|development and test changes only|(does not|doesn't) (alter|affect|change)|is unchanged/i;
+
+/** Files that don't change runtime behavior. */
+const NON_RUNTIME_FILE =
+  /^(?:package\.json|package-lock\.json|Dockerfile|renovate\.json|\.renovaterc.*|tsconfig.*\.json|eslint\..*|\.editorconfig|\.gitignore|\.npmrc|\.nvmrc|\.node-version|.*\.md|(?:\.github|scripts|test|tests|docs)\/.*)$/;
+
+/**
+ * True when everything since the last tag is dependencies, tooling, tests,
+ * or docs — the case where accurate notes can be generated from the diff
+ * alone, with no hand-written prose needed.
+ */
+function dependencyOnly(prevTag) {
+  // Net diff is the truth for what ships; commit subjects can describe
+  // work that later netted out, so they don't veto this.
+  if (!prevTag) return false;
+  const files = git(['diff', '--name-only', `${prevTag}..HEAD`], {
+    allowFail: true,
+  })
+    .split('\n')
+    .filter(Boolean);
+  return files.every((f) => NON_RUNTIME_FILE.test(f));
+}
+
+function runtimeChanges(prevTag) {
+  const docker = dockerBaseChange(prevTag);
+  return [
+    ...dependencyChanges(prevTag).runtime.map((d) => d.change),
+    ...(docker ? [docker] : []),
+  ];
+}
+
+/** Concise, accurate section for a dependency-only release. */
+function generatedDependencyBody(prevTag) {
+  const deps = dependencyChanges(prevTag);
+  const docker = dockerBaseChange(prevTag);
+  const bullets = [];
+  const depBullet = dependencyBullet(deps);
+  if (depBullet) bullets.push(depBullet);
+  if (docker) bullets.push(docker);
+  if (!bullets.length) return '### Changed\n\n- Dependency updates.';
+  const intro =
+    deps.runtime.length || docker
+      ? 'Dependency updates only.'
+      : 'Development dependency updates only; no runtime changes.';
+  return `${intro}\n\n### Changed\n\n${bullets.map((b) => `- ${b}`).join('\n')}`;
+}
+
+const PROSE_LIMIT = 900;
+function proseLength(body) {
+  return body
+    .split('\n')
+    .filter((line) => !/^- (Dependency updates|Docker base image)/.test(line))
+    .join('\n')
+    .trim().length;
+}
+
+/**
+ * Make hand-written notes accurate instead of failing on them. Returns a
+ * replacement body, or null to keep the original (with dependency bullets
+ * appended by the caller).
+ */
+function accurateBody(body) {
+  const prevTag = previousTag();
+  if (!prevTag) return null;
+  const contradicted =
+    NO_IMPACT_CLAIM.test(body) && runtimeChanges(prevTag).length > 0;
+  if (dependencyOnly(prevTag) && (contradicted || proseLength(body) > PROSE_LIMIT)) {
+    console.log(
+      'CHANGELOG.md: dependency-only change since ' +
+        `${prevTag}; replacing hand-written notes with a generated accurate section.`,
+    );
+    return generatedDependencyBody(prevTag);
+  }
+  if (contradicted) {
+    // Real notes with a false no-impact claim: drop the claiming
+    // paragraph(s); the caller appends the runtime changes.
+    console.log(
+      'CHANGELOG.md: removing no-impact claim contradicted by runtime ' +
+        `changes since ${prevTag}: ${runtimeChanges(prevTag).join('; ')}.`,
+    );
+    return body
+      .split(/\n\s*\n/)
+      .filter((paragraph) => !NO_IMPACT_CLAIM.test(paragraph))
+      .join('\n\n')
+      .trim();
+  }
+  return null;
+}
+
+/** Replace a section's body, preserving any link definitions after it. */
+function replaceSectionBody(lines, section, body) {
+  const links = lines
+    .slice(section.start + 1, section.end)
+    .filter((line) => /^\[[^\]]+\]:\s/.test(line));
+  return [
+    ...lines.slice(0, section.start + 1),
+    '',
+    ...body.split('\n'),
+    '',
+    ...links,
+    ...(links.length ? [''] : []),
+    ...lines.slice(section.end),
+  ];
+}
+
 function generatedBody() {
   const prevTag = previousTag();
+  if (prevTag && dependencyOnly(prevTag)) {
+    return generatedDependencyBody(prevTag);
+  }
   const bullets = [];
   if (prevTag) {
     bullets.push(...humanCommits(prevTag));
@@ -209,9 +326,6 @@ function dependencyBullet(deps) {
   return null;
 }
 
-const NO_IMPACT_CLAIM =
-  /nothing (here )?(alters|changes)|no user-facing|development and test changes only|(does not|doesn't) (alter|affect|change)|is unchanged/i;
-
 function dependencyBullets(existingBody) {
   const prevTag = previousTag();
   if (!prevTag) return [];
@@ -230,21 +344,6 @@ function dependencyBullets(existingBody) {
   // Checked independently: mentioning dependency updates says nothing
   // about the Docker base image.
   const docker = dockerBaseChange(prevTag);
-  // A hand-written "nothing changes for users" claim is only the author's
-  // word; verify it against the actual diff. Runtime dependency or Docker
-  // base image changes contradict it, and shipping both would be wrong.
-  const runtimeChanges = [
-    ...dependencyChanges(prevTag).runtime.map((d) => d.change),
-    ...(docker ? [docker] : []),
-  ];
-  if (runtimeChanges.length && NO_IMPACT_CLAIM.test(existingBody)) {
-    console.error(
-      'The release notes claim no user-facing/runtime impact, but since ' +
-        `${prevTag} these runtime changes landed: ${runtimeChanges.join('; ')}. ` +
-        'Update the notes to describe them (or remove the claim) and re-run.',
-    );
-    process.exit(1);
-  }
   if (docker && !/docker base image/i.test(existingBody)) bullets.push(docker);
   return bullets;
 }
@@ -322,6 +421,15 @@ const existing = secs.find((s) => s.label === version);
 const unreleased = secs.find((s) => s.label === 'Unreleased');
 
 if (existing?.body) {
+  const accurate = accurateBody(existing.body);
+  if (accurate !== null) {
+    let out = replaceSectionBody(lines, existing, accurate);
+    const section = sections(out).find((s) => s.label === version);
+    out = insertBullets(out, section, dependencyBullets(accurate));
+    writeChangelog(out.join('\n'));
+    console.log(`CHANGELOG.md: [${version}] notes made accurate automatically.`);
+    process.exit(0);
+  }
   const bullets = dependencyBullets(existing.body);
   if (!bullets.length) {
     console.log(`CHANGELOG.md already documents ${version}; leaving it alone.`);
@@ -351,7 +459,14 @@ if (existing) {
   out[unreleased.start] = `## [${version}] - ${today}`;
   out.splice(unreleased.start, 0, '## [Unreleased]', '');
   const promoted = sections(out).find((s) => s.label === version);
-  out = insertBullets(out, promoted, dependencyBullets(unreleased.body));
+  const accurate = accurateBody(unreleased.body);
+  if (accurate !== null) {
+    out = replaceSectionBody(out, promoted, accurate);
+    const section = sections(out).find((s) => s.label === version);
+    out = insertBullets(out, section, dependencyBullets(accurate));
+  } else {
+    out = insertBullets(out, promoted, dependencyBullets(unreleased.body));
+  }
   action = `promoted [Unreleased] to [${version}] - ${today}`;
 } else {
   const section = [`## [${version}] - ${today}`, '', ...generatedBody().split('\n'), ''];
