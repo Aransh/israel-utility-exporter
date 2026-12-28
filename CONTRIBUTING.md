@@ -32,3 +32,16 @@ servers, so no real credentials are needed to run them.
 Publishing the actual release (tagging, building and pushing the Docker
 image) is a separate, maintainer-only step — not something a PR needs to
 trigger or wait on.
+
+For a dependency-update release, the maintainer can instead run the
+**docker-release** workflow from `main` with the new tag and
+**override_version** ticked: the workflow bumps
+`package.json`/`package-lock.json` and updates `CHANGELOG.md` — promoting
+`[Unreleased]` if it has content, otherwise generating a section from the
+net change since the last tag — in one release commit pushed to `main`
+before publishing, and tags that commit. It is off by default: unticked, any
+mismatch between the tag, `package.json`, and `CHANGELOG.md` fails the run.
+Feature/fix PRs still carry their own bump and changelog entry as above;
+the override path is for releases whose notes are just dependency updates.
+Tick **dry_run** together with it to preview the release commit and notes
+without committing, pushing, or publishing anything.
