@@ -148,40 +148,85 @@ jobs:
           set -euo pipefail
           release_sha="${GITHUB_SHA}"
           if [[ "${OVERRIDE}" == "true" ]]; then
-            packaged=$(node -p "require('./package.json').version")
-            if [[ "${packaged}" != "${VERSION}" ]]; then
-              # npm version keeps package-lock.json in sync; editing
-              # package.json by hand is how the two drifted apart before.
-              npm version "${VERSION}" --no-git-tag-version
+            # Retry recovery: a previous attempt may already have pushed the
+            # release commit, then failed publishing or tagging. Reuse that
+            # commit instead of rebuilding it — a re-run of the same workflow
+            # run starts from the original dispatch commit, so rebuilding
+            # would push non-fast-forward, and a fresh dispatch after main
+            # advanced would publish/tag newer code than the changelog (or
+            # an already-published package) covers.
+            git fetch --quiet origin main
+            existing=""
+            while read -r sha subject; do
+              if [[ "${subject}" == "chore(release): ${VERSION}" ]]; then
+                existing="${sha}"
+                break
+              fi
+            done < <(git log origin/main --format='%H %s')
+            existing_version=""
+            if [[ -n "${existing}" ]]; then
+              existing_version=$(git show "${existing}:package.json" | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>console.log(JSON.parse(d).version))")
             fi
-            node scripts/prepare-release.mjs "${VERSION}"
-            if [[ -n "$(git status --porcelain)" ]]; then
-              changed=$(git diff --name-only)
-              echo "Release commit will contain:"
-              echo "${changed}"
-              unexpected=$(echo "${changed}" | grep -Ev '^(package\.json|package-lock\.json|CHANGELOG\.md)$' || true)
-              if [[ -n "${unexpected}" ]]; then
-                echo "::error::Refusing to commit unexpected files: ${unexpected}"
-                exit 1
-              fi
-              if [[ "${DRY_RUN}" == "true" ]]; then
-                echo "::notice::Dry run: release commit prepared locally, not committed or pushed."
-                git diff
-              else
-                git config user.name "github-actions[bot]"
-                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-                git add package.json package-lock.json CHANGELOG.md
-                git commit -m "chore(release): ${VERSION}"
-                git push origin "HEAD:refs/heads/main"
-                release_sha=$(git rev-parse HEAD)
-              fi
+            if [[ -n "${existing}" && "${existing_version}" == "${VERSION}" ]]; then
+              echo "::notice::Reusing release commit ${existing} already on main for ${VERSION}."
+              git checkout --quiet --detach "${existing}"
+              release_sha="${existing}"
             else
-              echo "::notice::override_version is on, but package.json and CHANGELOG.md already match ${VERSION}; nothing to commit."
+              packaged=$(node -p "require('./package.json').version")
+              lock_version=$(node -p "require('./package-lock.json').version")
+              lock_root=$(node -p "require('./package-lock.json').packages[''].version")
+              if [[ "${packaged}" != "${VERSION}" || "${lock_version}" != "${VERSION}" || "${lock_root}" != "${VERSION}" ]]; then
+                # npm version keeps package-lock.json in sync; editing
+                # package.json by hand is how the two drifted apart before.
+                # --allow-same-version covers package.json already matching
+                # while the lockfile is stale.
+                npm version "${VERSION}" --no-git-tag-version --allow-same-version
+              fi
+              node scripts/prepare-release.mjs "${VERSION}"
+              if [[ -n "$(git status --porcelain)" ]]; then
+                changed=$(git diff --name-only)
+                echo "Release commit will contain:"
+                echo "${changed}"
+                unexpected=$(echo "${changed}" | grep -Ev '^(package\.json|package-lock\.json|CHANGELOG\.md)$' || true)
+                if [[ -n "${unexpected}" ]]; then
+                  echo "::error::Refusing to commit unexpected files: ${unexpected}"
+                  exit 1
+                fi
+                if [[ "${DRY_RUN}" == "true" ]]; then
+                  echo "::notice::Dry run: release commit prepared locally, not committed or pushed."
+                  git diff
+                else
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  git add package.json package-lock.json CHANGELOG.md
+                  git commit -m "chore(release): ${VERSION}"
+                  git push origin "HEAD:refs/heads/main"
+                  release_sha=$(git rev-parse HEAD)
+                fi
+              else
+                echo "::notice::override_version is on, but package.json and CHANGELOG.md already match ${VERSION}; nothing to commit."
+              fi
             fi
             echo "Release notes for ${VERSION}:"
             node scripts/changelog.mjs "${VERSION}"
           fi
           echo "release_sha=${release_sha}" >> "$GITHUB_OUTPUT"
+
+      # The verify job checked the dispatch commit; with override_version
+      # the tree being published is the release commit prepared above, so
+      # run the full checks against that exact tree before building.
+      - uses: actions/setup-node@v7
+        if: inputs.override_version == true
+        with:
+          node-version: 26.x
+          cache: npm
+
+      - name: Verify the release commit (override)
+        if: inputs.override_version == true
+        run: |
+          set -euo pipefail
+          npm ci
+          npm test
 
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
