@@ -41,6 +41,11 @@ For a dependency-update release, the maintainer can instead run the
 net change since the last tag — in one release commit pushed to `main`
 before publishing, and tags that commit. It is off by default: unticked, any
 mismatch between the tag, `package.json`, and `CHANGELOG.md` fails the run.
+Keep `[Unreleased]` entries release-note-sized: whatever is there ships
+verbatim as the GitHub release notes, and the workflow refuses sections
+over 900 characters of prose (dependency bullets excluded). A claim that
+nothing user-facing changed is also checked against the actual runtime
+dependency/Docker diff and fails the run if contradicted.
 Feature/fix PRs still carry their own bump and changelog entry as above;
 the override path is for releases whose notes are just dependency updates.
 Tick **dry_run** together with it to preview the release commit and notes

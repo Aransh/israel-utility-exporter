@@ -209,6 +209,9 @@ function dependencyBullet(deps) {
   return null;
 }
 
+const NO_IMPACT_CLAIM =
+  /nothing (here )?(alters|changes)|no user-facing|development and test changes only|(does not|doesn't) (alter|affect|change)|is unchanged/i;
+
 function dependencyBullets(existingBody) {
   const prevTag = previousTag();
   if (!prevTag) return [];
@@ -227,6 +230,21 @@ function dependencyBullets(existingBody) {
   // Checked independently: mentioning dependency updates says nothing
   // about the Docker base image.
   const docker = dockerBaseChange(prevTag);
+  // A hand-written "nothing changes for users" claim is only the author's
+  // word; verify it against the actual diff. Runtime dependency or Docker
+  // base image changes contradict it, and shipping both would be wrong.
+  const runtimeChanges = [
+    ...dependencyChanges(prevTag).runtime.map((d) => d.change),
+    ...(docker ? [docker] : []),
+  ];
+  if (runtimeChanges.length && NO_IMPACT_CLAIM.test(existingBody)) {
+    console.error(
+      'The release notes claim no user-facing/runtime impact, but since ' +
+        `${prevTag} these runtime changes landed: ${runtimeChanges.join('; ')}. ` +
+        'Update the notes to describe them (or remove the claim) and re-run.',
+    );
+    process.exit(1);
+  }
   if (docker && !/docker base image/i.test(existingBody)) bullets.push(docker);
   return bullets;
 }

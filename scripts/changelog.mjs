@@ -7,7 +7,9 @@
  *
  * Exits 1 with a message on stderr when there is no section for that version,
  * which is what lets the release workflow refuse to publish an undocumented
- * release instead of shipping empty notes.
+ * release instead of shipping empty notes. Also exits 1 when the section's
+ * prose (excluding generated dependency bullets) exceeds the release-note
+ * limit below, so a journal-length [Unreleased] entry cannot ship as-is.
  */
 import { readFileSync } from 'node:fs';
 
@@ -52,6 +54,25 @@ if (!inSection) {
 const notes = body.join('\n').trim();
 if (notes.length === 0) {
   console.error(`The CHANGELOG.md section for ${requested} is empty. Fill it in before releasing.`);
+  process.exit(1);
+}
+
+// Release notes are user-facing, not an engineering journal: cap the prose.
+// Generated dependency/Docker bullets don't count — their length is data,
+// not writing. Keep [Unreleased] entries release-note-sized; put the long
+// explanation in the commit message or PR description instead.
+const PROSE_LIMIT = 900;
+const prose = notes
+  .split('\n')
+  .filter((line) => !/^- (Dependency updates|Docker base image)/.test(line))
+  .join('\n')
+  .trim();
+if (prose.length > PROSE_LIMIT) {
+  console.error(
+    `The CHANGELOG.md section for ${requested} is ${prose.length} characters of prose ` +
+      `(limit ${PROSE_LIMIT}, excluding dependency bullets). ` +
+      'Trim it to release-note size before releasing.',
+  );
   process.exit(1);
 }
 
