@@ -4,14 +4,23 @@ name: docker-release
 # CHANGELOG.md section, merge that, then run this workflow from the Actions
 # tab with the matching tag. It re-runs the full build, builds and pushes a
 # multi-arch image to Docker Hub, then creates the tag and GitHub release with
-# that changelog section as its notes.
+# that changelog section as its notes. Alternatively tick override_version
+# and give it the new tag: the workflow bumps package.json/package-lock.json
+# and updates CHANGELOG.md (promoting [Unreleased], or generating a section
+# from the net change since the last tag) in one release commit pushed to
+# main before publishing.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to release, e.g. v1.0.0 or v1.0.0-beta.2. Must match the version in package.json.'
+        description: 'Tag to release, e.g. v1.0.0 or v1.0.0-beta.2. Must match the version in package.json, unless override_version is ticked.'
         required: true
         type: string
+      override_version:
+        description: 'Update package.json/package-lock.json and CHANGELOG.md to the tag in a release commit pushed to main before publishing. Off (default): any mismatch fails the run.'
+        required: false
+        default: false
+        type: boolean
       prerelease:
         description: 'Mark as a prerelease on GitHub and skip the "latest" Docker tag.'
         required: false
@@ -50,6 +59,8 @@ jobs:
         id: resolve
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          OVERRIDE: ${{ inputs.override_version }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
 
@@ -62,8 +73,17 @@ jobs:
           tag="v${version}"
 
           packaged=$(node -p "require('./package.json').version")
-          if [[ "${packaged}" != "${version}" ]]; then
-            echo "::error::package.json is at ${packaged}, but you asked to release ${tag}. Bump the version, merge it, then run this again."
+          if [[ "${packaged}" != "${version}" && "${OVERRIDE}" != "true" ]]; then
+            echo "::error::package.json is at ${packaged}, but you asked to release ${tag}. Bump the version, merge it, then run this again — or tick override_version to have the workflow do it."
+            exit 1
+          fi
+
+          # The override path pushes a release commit to main, so it only
+          # makes sense dispatched from main. A dry run pushes nothing and
+          # may run from any branch, which is how the override path itself
+          # gets tested before it lands on main.
+          if [[ "${OVERRIDE}" == "true" && "${DRY_RUN}" != "true" && "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "::error::override_version pushes a release commit to main; run this workflow from main, or tick dry_run to only preview it."
             exit 1
           fi
 
@@ -82,11 +102,16 @@ jobs:
       - name: Check the changelog documents this version
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
+          OVERRIDE: ${{ inputs.override_version }}
         run: |
           set -euo pipefail
-          if ! node scripts/changelog.mjs "${VERSION}" > /dev/null; then
-            echo "::error::CHANGELOG.md has no usable section for ${VERSION}. Add \"## [${VERSION}] - $(date -u +%Y-%m-%d)\" with the notes, merge it, then run this again."
-            exit 1
+          if ! node scripts/changelog.mjs "${VERSION}" > /dev/null 2>&1; then
+            if [[ "${OVERRIDE}" == "true" ]]; then
+              echo "::notice::CHANGELOG.md has no section for ${VERSION} yet; override_version will promote [Unreleased] or generate one in the release commit."
+            else
+              echo "::error::CHANGELOG.md has no usable section for ${VERSION}. Add \"## [${VERSION}] - $(date -u +%Y-%m-%d)\" with the notes, merge it, then run this again — or tick override_version to have the workflow do it."
+              exit 1
+            fi
           fi
 
   # Reuses the normal build so a publish can only happen on a commit that
@@ -104,6 +129,59 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      # With override_version ticked, the version bump and changelog update
+      # land in one release commit pushed to main BEFORE anything is
+      # published, and the tag below points at that commit — so the tagged
+      # tree is exactly what shipped. Any failure here (main moved since
+      # dispatch, branch protection) stops the release with nothing
+      # published; a publish failure after the push is recovered by simply
+      # re-running the same tag. In a dry run everything happens locally
+      # and nothing is committed or pushed.
+      - name: Prepare release commit (override)
+        id: prepare
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          OVERRIDE: ${{ inputs.override_version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          release_sha="${GITHUB_SHA}"
+          if [[ "${OVERRIDE}" == "true" ]]; then
+            packaged=$(node -p "require('./package.json').version")
+            if [[ "${packaged}" != "${VERSION}" ]]; then
+              # npm version keeps package-lock.json in sync; editing
+              # package.json by hand is how the two drifted apart before.
+              npm version "${VERSION}" --no-git-tag-version
+            fi
+            node scripts/prepare-release.mjs "${VERSION}"
+            if [[ -n "$(git status --porcelain)" ]]; then
+              changed=$(git diff --name-only)
+              echo "Release commit will contain:"
+              echo "${changed}"
+              unexpected=$(echo "${changed}" | grep -Ev '^(package\.json|package-lock\.json|CHANGELOG\.md)$' || true)
+              if [[ -n "${unexpected}" ]]; then
+                echo "::error::Refusing to commit unexpected files: ${unexpected}"
+                exit 1
+              fi
+              if [[ "${DRY_RUN}" == "true" ]]; then
+                echo "::notice::Dry run: release commit prepared locally, not committed or pushed."
+                git diff
+              else
+                git config user.name "github-actions[bot]"
+                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                git add package.json package-lock.json CHANGELOG.md
+                git commit -m "chore(release): ${VERSION}"
+                git push origin "HEAD:refs/heads/main"
+                release_sha=$(git rev-parse HEAD)
+              fi
+            else
+              echo "::notice::override_version is on, but package.json and CHANGELOG.md already match ${VERSION}; nothing to commit."
+            fi
+            echo "Release notes for ${VERSION}:"
+            node scripts/changelog.mjs "${VERSION}"
+          fi
+          echo "release_sha=${release_sha}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
@@ -150,6 +228,7 @@ jobs:
           TAG: ${{ needs.check.outputs.tag }}
           VERSION: ${{ needs.check.outputs.version }}
           PRERELEASE: ${{ inputs.prerelease }}
+          RELEASE_SHA: ${{ steps.prepare.outputs.release_sha }}
         run: |
           set -euo pipefail
           if gh release view "${TAG}" >/dev/null 2>&1; then
@@ -172,7 +251,7 @@ jobs:
 
           # gh creates the tag at --target, so there is no separate tag push.
           gh release create "${TAG}" \
-            --target "${GITHUB_SHA}" \
+            --target "${RELEASE_SHA}" \
             --title "${TAG}" \
             --notes-file "${notes}" \
             $([ "${PRERELEASE}" = "true" ] && echo --prerelease)
